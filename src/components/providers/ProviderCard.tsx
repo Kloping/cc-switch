@@ -65,6 +65,8 @@ import {
   XaiAccountSubtitle,
 } from "./ProviderCardAccountLines";
 import { ProviderCardActions } from "./ProviderCardActions";
+import { CardModelStrip } from "./CardModelStrip";
+import { resolveCardModelChips } from "./cardModels";
 import {
   terminalAvailable,
   terminalIsIsolated,
@@ -263,6 +265,12 @@ export function ProviderCard({
 
   const copilotSummary = useMemo(
     () => (appId === "copilot" ? extractCopilotSummary(provider) : null),
+    [appId, provider],
+  );
+
+  // 仅 Claude Code / Codex 卡片在中央展示默认模型和前 2 个模型
+  const cardModelChips = useMemo(
+    () => resolveCardModelChips(appId, provider),
     [appId, provider],
   );
 
@@ -522,117 +530,127 @@ export function ProviderCard({
         dragHandleProps?.isDragging && "cursor-grabbing shadow-v7-md",
       )}
     >
-      <div className="flex min-h-card items-center gap-3 py-card-y pe-3 ps-2">
-        {dragHandleProps ? (
-          <button
-            type="button"
-            className={cn(
-              "flex h-6 w-4 shrink-0 cursor-grab items-center justify-center text-fg-3 opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 active:cursor-grabbing",
-              dragHandleProps.isDragging && "cursor-grabbing opacity-100",
-            )}
-            aria-label={t("provider.dragHandle")}
-            {...dragHandleProps.attributes}
-            {...dragHandleProps.listeners}
-          >
-            <GripVertical className="h-4 w-4" />
-          </button>
-        ) : (
-          <span className="w-4 shrink-0" />
+      <div
+        className={cn(
+          "flex min-h-card items-center gap-3 py-card-y pe-3 ps-2",
+          cardModelChips.length > 0 &&
+            "grid grid-cols-[minmax(0,1fr)_200px_minmax(0,1fr)]",
         )}
-
-        <ProviderIconBox
-          icon={resolveProviderIcon(appId, provider.icon, provider.iconColor)}
-          name={provider.name}
-          color={provider.iconColor}
-          className={cn(
-            // 不再垫白底：单色 / 近黑笔画的图标跟随文字色（ProviderIcon 里换成 currentColor），
-            // 自带底色的 tile 图标铺满整框
-            "bg-transparent text-fg-1",
-            presentation.dim && "opacity-60",
-          )}
-          fallbackClassName="bg-transparent text-fg-2"
-        />
-
-        <div className="min-w-0 flex-1">
-          <div className="flex min-w-0 items-center gap-1.5">
-            <h3
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-3">
+          {dragHandleProps ? (
+            <button
+              type="button"
               className={cn(
-                "m-0 min-w-0 truncate text-strong",
-                presentation.dim ? "text-fg-2" : "text-fg-1",
+                "flex h-6 w-4 shrink-0 cursor-grab items-center justify-center text-fg-3 opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 active:cursor-grabbing",
+                dragHandleProps.isDragging && "cursor-grabbing opacity-100",
               )}
-              title={provider.name}
+              aria-label={t("provider.dragHandle")}
+              {...dragHandleProps.attributes}
+              {...dragHandleProps.listeners}
             >
-              {provider.name}
-            </h3>
-            {presentation.chips.map((chip) => (
-              <CardChipBadge key={chip.key} chip={chip} />
-            ))}
-            {presentation.showHealth && health && (
-              <HealthChip
-                consecutiveFailures={health.consecutive_failures}
-                isHealthy={health.is_healthy}
+              <GripVertical className="h-4 w-4" />
+            </button>
+          ) : (
+            <span className="w-4 shrink-0" />
+          )}
+
+          <ProviderIconBox
+            icon={resolveProviderIcon(appId, provider.icon, provider.iconColor)}
+            name={provider.name}
+            color={provider.iconColor}
+            className={cn(
+              // 不再垫白底：单色 / 近黑笔画的图标跟随文字色（ProviderIcon 里换成 currentColor），
+              // 自带底色的 tile 图标铺满整框
+              "bg-transparent text-fg-1",
+              presentation.dim && "opacity-60",
+            )}
+            fallbackClassName="bg-transparent text-fg-2"
+          />
+
+          <div className="min-w-0 flex-1">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <h3
+                className={cn(
+                  "m-0 min-w-0 truncate text-strong",
+                  presentation.dim ? "text-fg-2" : "text-fg-1",
+                )}
+                title={provider.name}
+              >
+                {provider.name}
+              </h3>
+              {presentation.chips.map((chip) => (
+                <CardChipBadge key={chip.key} chip={chip} />
+              ))}
+              {presentation.showHealth && health && (
+                <HealthChip
+                  consecutiveFailures={health.consecutive_failures}
+                  isHealthy={health.is_healthy}
+                />
+              )}
+            </div>
+
+            {isCodebuddyOfficial ? (
+              <CodebuddyOfficialAccountLine
+                accountId={codebuddyAccountId}
+                manualNote={manualNote}
               />
+            ) : appId === "workbuddy" && isWorkBuddyOfficial(provider) ? (
+              <WorkBuddyOfficialAccountLine provider={provider} />
+            ) : isCodexOauth ? (
+              <CodexOauthAccountLine
+                provider={provider}
+                accountId={managedCodexAccountId}
+                manualNote={manualNote}
+                planSuffix={planSuffix()}
+                onEdit={onEdit}
+                allowChooseAccount={!isOfficial}
+              />
+            ) : grokBoundAccountId ? (
+              <GrokBoundAccountLine
+                accountId={grokBoundAccountId}
+                providerName={provider.name}
+                note={manualNote}
+                plan={subtitlePlan}
+              />
+            ) : claudeBoundAccountId ? (
+              <ClaudeBoundAccountLine
+                accountId={claudeBoundAccountId}
+                providerName={provider.name}
+                note={manualNote}
+                showPlan={usageEnabled}
+              />
+            ) : canShowAgyAccount ? (
+              <AgyOfficialSubtitle
+                boundAccountId={agyBoundAccountId}
+                manualNote={manualNote}
+                planSuffix={planSuffix("-ms-0.5")}
+                fallback={oauthSubtitle}
+              />
+            ) : copilotCliBoundAccountId ? (
+              <CopilotCliOfficialSubtitle
+                providerName={provider.name}
+                accountId={copilotCliBoundAccountId}
+                manualNote={manualNote}
+                model={copilotSummary}
+                planSuffix={planSuffix("-ms-0.5")}
+              />
+            ) : copilotSummary ? (
+              <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-caption text-fg-2">
+                <span className="min-w-0 truncate" title={copilotSummary}>
+                  {copilotSummary}
+                </span>
+                {planSuffix("-ms-0.5")}
+              </div>
+            ) : (
+              oauthSubtitle
             )}
           </div>
-
-          {isCodebuddyOfficial ? (
-            <CodebuddyOfficialAccountLine
-              accountId={codebuddyAccountId}
-              manualNote={manualNote}
-            />
-          ) : appId === "workbuddy" && isWorkBuddyOfficial(provider) ? (
-            <WorkBuddyOfficialAccountLine provider={provider} />
-          ) : isCodexOauth ? (
-            <CodexOauthAccountLine
-              provider={provider}
-              accountId={managedCodexAccountId}
-              manualNote={manualNote}
-              planSuffix={planSuffix()}
-              onEdit={onEdit}
-              allowChooseAccount={!isOfficial}
-            />
-          ) : grokBoundAccountId ? (
-            <GrokBoundAccountLine
-              accountId={grokBoundAccountId}
-              providerName={provider.name}
-              note={manualNote}
-              plan={subtitlePlan}
-            />
-          ) : claudeBoundAccountId ? (
-            <ClaudeBoundAccountLine
-              accountId={claudeBoundAccountId}
-              providerName={provider.name}
-              note={manualNote}
-              showPlan={usageEnabled}
-            />
-          ) : canShowAgyAccount ? (
-            <AgyOfficialSubtitle
-              boundAccountId={agyBoundAccountId}
-              manualNote={manualNote}
-              planSuffix={planSuffix("-ms-0.5")}
-              fallback={oauthSubtitle}
-            />
-          ) : copilotCliBoundAccountId ? (
-            <CopilotCliOfficialSubtitle
-              providerName={provider.name}
-              accountId={copilotCliBoundAccountId}
-              manualNote={manualNote}
-              model={copilotSummary}
-              planSuffix={planSuffix("-ms-0.5")}
-            />
-          ) : copilotSummary ? (
-            <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-caption text-fg-2">
-              <span className="min-w-0 truncate" title={copilotSummary}>
-                {copilotSummary}
-              </span>
-              {planSuffix("-ms-0.5")}
-            </div>
-          ) : (
-            oauthSubtitle
-          )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-3">
+        {cardModelChips.length > 0 && <CardModelStrip chips={cardModelChips} />}
+
+        <div className="flex shrink-0 items-center justify-end gap-3">
           {/* 额度列宽度随密度变化（见 QuotaLines 与 --w-quota-*） */}
           <div className="max-w-[calc(var(--w-quota-text,136px)+var(--w-quota-pace,56px)+var(--w-quota-reset,52px)+20px)] text-end">
             <div className="flex items-center justify-end gap-1">
