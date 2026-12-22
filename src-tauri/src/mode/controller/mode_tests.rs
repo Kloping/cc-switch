@@ -3700,6 +3700,254 @@ async fn set_member(state: &AppState, id: &str, enabled: bool) -> Vec<StackMembe
 
 #[tokio::test]
 #[serial]
+async fn stack_role_bindings_follow_selected_members_and_fall_back_safely() {
+    let _home = Home::new();
+    seed_settings(USER_SETTINGS);
+    let state = state_with(AppType::Claude, &stack_rows(), "a").await;
+    enter(&state, &AppType::Claude, true).await.expect("enter");
+    set_member(&state, "kimi", true).await;
+    set_member(&state, "zhipu", true).await;
+
+    let selected = StackRoleBindings {
+        haiku: Some(state::StackRoleTarget {
+            provider_id: "zhipu".into(),
+            model_id: "ccs-claude-zhipu--glm-5.2[1m]".into(),
+        }),
+        opus: Some(state::StackRoleTarget {
+            provider_id: "kimi".into(),
+            model_id: "ccs-claude-kimi--kimi-k3".into(),
+        }),
+        ..Default::default()
+    };
+    set_stack_role_bindings(&state, &AppType::Claude, selected.clone())
+        .await
+        .expect("save role bindings");
+    let env = settings()["env"].clone();
+    // haiku 档也带 1M 标记：Stack id 不是 claude- 开头，不带标记会按 200K 算。
+    assert_eq!(
+        env["ANTHROPIC_DEFAULT_HAIKU_MODEL"],
+        "ccs-claude-zhipu--glm-5.2[1m]"
+    );
+    assert_eq!(env["ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME"], "glm-5.2");
+    assert_eq!(
+        env["ANTHROPIC_DEFAULT_OPUS_MODEL"],
+        "ccs-claude-kimi--kimi-k3"
+    );
+    assert_eq!(
+        env["ANTHROPIC_DEFAULT_SONNET_MODEL"],
+        "ccs-claude-a--claude-sonnet-4-6"
+    );
+    assert_eq!(
+        env["ANTHROPIC_DEFAULT_FABLE_MODEL"],
+        "ccs-claude-a--claude-sonnet-4-6"
+    );
+    assert_eq!(
+        stack_views(&state, &AppType::Claude).unwrap().role_bindings,
+        Some(selected)
+    );
+
+    set_member(&state, "kimi", false).await;
+    let view = stack_views(&state, &AppType::Claude).unwrap();
+    assert_eq!(view.role_invalid, vec!["opus"]);
+    assert_eq!(
+        settings()["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"],
+        "ccs-claude-a--claude-sonnet-4-6"
+    );
+    assert_eq!(
+        settings()["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"],
+        "ccs-claude-zhipu--glm-5.2[1m]"
+    );
+    set_member(&state, "kimi", true).await;
+    assert!(stack_views(&state, &AppType::Claude)
+        .unwrap()
+        .role_invalid
+        .is_empty());
+    assert_eq!(
+        settings()["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"],
+        "ccs-claude-kimi--kimi-k3"
+    );
+
+    // 更换默认供应商只影响未绑定的档位，显式绑定保持目标。
+    ProviderService::switch(&state, AppType::Claude, "zhipu").expect("switch default");
+    assert_eq!(
+        settings()["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"],
+        "ccs-claude-kimi--kimi-k3"
+    );
+    assert_eq!(
+        settings()["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"],
+        "ccs-claude-zhipu--glm-5.2[1m]"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn a_renamed_model_keeps_its_invalid_binding_while_other_roles_can_change() {
+    let _home = Home::new();
+    seed_settings(USER_SETTINGS);
+    let state = state_with(AppType::Claude, &stack_rows(), "a").await;
+    enter(&state, &AppType::Claude, true).await.expect("enter");
+    set_member(&state, "kimi", true).await;
+    let old_target = state::StackRoleTarget {
+        provider_id: "kimi".into(),
+        model_id: "ccs-claude-kimi--kimi-k3".into(),
+    };
+    set_stack_role_bindings(
+        &state,
+        &AppType::Claude,
+        StackRoleBindings {
+            opus: Some(old_target.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("bind opus");
+
+    let mut kimi = state
+        .db
+        .get_provider_by_id("kimi", &AppType::Claude)
+        .unwrap()
+        .unwrap();
+    kimi.settings_config["env"]["ANTHROPIC_MODEL"] = json!("kimi-k4");
+    ProviderService::update(&state, AppType::Claude, None, kimi).expect("rename kimi model");
+    assert_eq!(
+        stack_views(&state, &AppType::Claude).unwrap().role_invalid,
+        vec!["opus"]
+    );
+    assert_eq!(
+        settings()["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"],
+        "ccs-claude-a--claude-sonnet-4-6"
+    );
+
+    let next = StackRoleBindings {
+        opus: Some(old_target),
+        sonnet: Some(state::StackRoleTarget {
+            provider_id: "kimi".into(),
+            model_id: "ccs-claude-kimi--kimi-k4".into(),
+        }),
+        ..Default::default()
+    };
+    set_stack_role_bindings(&state, &AppType::Claude, next.clone())
+        .await
+        .expect("bind sonnet");
+    assert_eq!(
+        stack_views(&state, &AppType::Claude).unwrap().role_bindings,
+        Some(next)
+    );
+    assert_eq!(
+        settings()["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"],
+        "ccs-claude-kimi--kimi-k4"
+    );
+    assert_eq!(
+        stack_views(&state, &AppType::Claude).unwrap().role_invalid,
+        vec!["opus"]
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn toggling_one_m_on_a_bound_model_keeps_the_binding() {
+    let _home = Home::new();
+    seed_settings(USER_SETTINGS);
+    let state = state_with(AppType::Claude, &stack_rows(), "a").await;
+    enter(&state, &AppType::Claude, true).await.expect("enter");
+    set_member(&state, "kimi", true).await;
+    let bound = StackRoleBindings {
+        opus: Some(state::StackRoleTarget {
+            provider_id: "kimi".into(),
+            model_id: "ccs-claude-kimi--kimi-k3".into(),
+        }),
+        ..Default::default()
+    };
+    set_stack_role_bindings(&state, &AppType::Claude, bound)
+        .await
+        .expect("bind opus");
+
+    for (model, id) in [
+        ("kimi-k3[1M]", "ccs-claude-kimi--kimi-k3[1m]"),
+        ("kimi-k3", "ccs-claude-kimi--kimi-k3"),
+    ] {
+        let mut kimi = state
+            .db
+            .get_provider_by_id("kimi", &AppType::Claude)
+            .unwrap()
+            .unwrap();
+        // 保存时主模型会补进各档，取消 1M 要一起改
+        for key in [
+            "ANTHROPIC_MODEL",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        ] {
+            kimi.settings_config["env"][key] = json!(model);
+        }
+        ProviderService::update(&state, AppType::Claude, None, kimi).expect("toggle 1M");
+        assert_eq!(settings()["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"], id);
+        let view = stack_views(&state, &AppType::Claude).unwrap();
+        assert!(view.role_invalid.is_empty());
+        assert_eq!(view.role_bindings.unwrap().opus.unwrap().model_id, id);
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn stack_role_bindings_reject_unpublished_models_and_apply_only_in_stack_mode() {
+    let _home = Home::new();
+    seed_settings(USER_SETTINGS);
+    let state = state_with(AppType::Claude, &stack_rows(), "a").await;
+    let invalid = StackRoleBindings {
+        opus: Some(state::StackRoleTarget {
+            provider_id: "kimi".into(),
+            model_id: "ccs-claude-kimi--kimi-k3".into(),
+        }),
+        ..Default::default()
+    };
+    assert!(
+        !set_stack_role_bindings(&state, &AppType::Claude, invalid.clone())
+            .await
+            .unwrap_err()
+            .partial
+    );
+    assert!(stack_state().role_bindings.is_empty());
+
+    set_member(&state, "kimi", true).await;
+    set_stack_role_bindings(&state, &AppType::Claude, invalid.clone())
+        .await
+        .expect("save before entering stack");
+    assert_eq!(stack_state().role_bindings, invalid);
+    enter(&state, &AppType::Claude, false)
+        .await
+        .expect("route mode");
+    assert_eq!(
+        settings()["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"],
+        "claude-opus-5"
+    );
+    enter(&state, &AppType::Claude, true)
+        .await
+        .expect("stack mode");
+    assert_eq!(
+        settings()["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"],
+        "ccs-claude-kimi--kimi-k3"
+    );
+    let mapped = settings()["env"].clone();
+    let mismatched = StackRoleBindings {
+        opus: Some(state::StackRoleTarget {
+            provider_id: "a".into(),
+            model_id: "ccs-claude-kimi--kimi-k3".into(),
+        }),
+        ..Default::default()
+    };
+    assert!(
+        !set_stack_role_bindings(&state, &AppType::Claude, mismatched)
+            .await
+            .unwrap_err()
+            .partial
+    );
+    assert_eq!(settings()["env"], mapped);
+    assert_eq!(stack_state().role_bindings, invalid);
+}
+
+#[tokio::test]
+#[serial]
 async fn stack_models_join_the_claude_contract_and_leave_with_it() {
     let _home = Home::new();
     seed_settings(USER_SETTINGS);
@@ -6355,6 +6603,16 @@ fn fake_models_sharing(
     keychain: Arc<std::sync::Mutex<CodexKeychainLogin>>,
     on_fetch: Option<Box<dyn Fn() + Send + Sync>>,
 ) -> FakeModels {
+    fake_codex(None, responses, keychain, on_fetch)
+}
+
+/// 同 [`fake_models_sharing`]，另给出本机 Codex 自带的列表（`None`：读不到）。
+fn fake_codex(
+    bundled: Option<Vec<Value>>,
+    responses: Vec<Fetch>,
+    keychain: Arc<std::sync::Mutex<CodexKeychainLogin>>,
+    on_fetch: Option<Box<dyn Fn() + Send + Sync>>,
+) -> FakeModels {
     let calls: Calls = Arc::default();
     let now = Arc::new(std::sync::Mutex::new(NOW));
     let responses = Arc::new(std::sync::Mutex::new(responses));
@@ -6362,7 +6620,7 @@ fn fake_models_sharing(
     Fake {
         version: Some("0.158.0".to_string()),
         responses: responses.clone(),
-        bundled: None,
+        bundled,
         keychain,
         keychain_reads: keychain_reads.clone(),
         now: now.clone(),
@@ -7023,4 +7281,137 @@ async fn codex_adding_a_keyless_first_provider_is_refused() {
         .unwrap()
         .is_none());
     assert_eq!(codex_text(), before);
+}
+
+// ---- 第三方卡片的 GPT 行：本机 Codex 升级后重写目录（#10608） ----
+
+/// 换上「本机 Codex 自带的列表」（`None`：读不到）。
+fn install_codex(bundled: Option<&[(&str, i64)]>) -> FakeModels {
+    fake_codex(
+        bundled.map(native_models),
+        Vec::new(),
+        Arc::new(std::sync::Mutex::new(CodexKeychainLogin::Missing)),
+        None,
+    )
+}
+
+/// CC Switch 启动后的第一次检查，升级 Codex 后的那次也一样。
+async fn recheck_codex(state: &AppState) {
+    official_models::reload_bundled().await;
+    check_codex_official_models(state).await;
+}
+
+const OLD_CODEX: &[(&str, i64)] = &[("gpt-5.5", 12)];
+const NEW_CODEX: &[(&str, i64)] = &[("gpt-6.3-astra", 1), ("gpt-5.5", 12)];
+
+fn codex_gpt_relay(id: &str) -> Provider {
+    codex_native(
+        id,
+        &format!("https://{id}.example/v1"),
+        "",
+        Some(json!({ "models": [{ "model": "gpt-6.3-astra" }] })),
+    )
+}
+
+/// 目录里的第一行是不是照搬官方条目（通用模板没有 `comp_hash`）。
+fn mirrors_official() -> bool {
+    codex_catalog()["models"][0]["comp_hash"] == "3000"
+}
+
+#[tokio::test]
+#[serial]
+async fn codex_direct_catalog_follows_an_upgraded_codex() {
+    let _home = Home::new();
+    seed_codex("", None);
+    let state = state_with(
+        AppType::Codex,
+        &[codex_gpt_relay("relay"), codex_gpt_relay("other")],
+        "other",
+    )
+    .await;
+    let fake = install_codex(Some(OLD_CODEX));
+    crate::codex_config::replace_codex_bundled_models(native_models(OLD_CODEX));
+    ProviderService::switch(&state, AppType::Codex, "relay").expect("direct relay");
+    assert!(
+        !mirrors_official(),
+        "this Codex does not know the model yet"
+    );
+
+    // 用户在 Codex 里换了模型；列表没变时什么都不写。
+    let config = codex_text().replace("gpt-relay", "picked-in-codex");
+    assert!(config.contains("picked-in-codex"));
+    fs::write(codex_config_path(), &config).unwrap();
+    let before = fs::read(crate::codex_config::get_codex_model_catalog_path()).unwrap();
+    recheck_codex(&state).await;
+    assert_eq!(
+        fs::read(crate::codex_config::get_codex_model_catalog_path()).unwrap(),
+        before
+    );
+    drop(fake);
+
+    // 读不到列表：保留原来的，不退回更差的目录。
+    let fake = install_codex(None);
+    recheck_codex(&state).await;
+    assert_eq!(
+        fs::read(crate::codex_config::get_codex_model_catalog_path()).unwrap(),
+        before
+    );
+    drop(fake);
+
+    // Codex 升级了：不用重启 CC Switch、不用重新切换，只换目录文件。
+    let _fake = install_codex(Some(NEW_CODEX));
+    recheck_codex(&state).await;
+    assert!(mirrors_official());
+    assert_eq!(codex_text(), config, "config.toml is left alone");
+}
+
+/// CC Switch 没开的时候 Codex 升级了：直连启动不写客户端文件，第一次检查补上。
+#[tokio::test]
+#[serial]
+async fn codex_direct_catalog_is_checked_after_startup() {
+    let _home = Home::new();
+    seed_codex("", None);
+    let state = state_with(
+        AppType::Codex,
+        &[codex_gpt_relay("relay"), codex_gpt_relay("other")],
+        "other",
+    )
+    .await;
+    // 这个线程还没读到过列表：和刚启动的进程一样，切换写的是通用模板。
+    let _fake = install_codex(Some(NEW_CODEX));
+    ProviderService::switch(&state, AppType::Codex, "relay").expect("direct relay");
+    startup(&state).await;
+    assert!(!mirrors_official());
+    recheck_codex(&state).await;
+    assert!(mirrors_official());
+
+    // 用户把目录指针换成自己的文件：不再碰 CC Switch 的目录。
+    let own = codex_text().replace("cc-switch-model-catalog.json", "my-catalog.json");
+    fs::write(codex_config_path(), &own).unwrap();
+    let before = fs::read(crate::codex_config::get_codex_model_catalog_path()).unwrap();
+    crate::codex_config::replace_codex_bundled_models(native_models(OLD_CODEX));
+    recheck_codex(&state).await;
+    assert_eq!(
+        fs::read(crate::codex_config::get_codex_model_catalog_path()).unwrap(),
+        before
+    );
+    assert_eq!(codex_text(), own);
+}
+
+#[tokio::test]
+#[serial]
+async fn codex_proxy_catalog_follows_an_upgraded_codex() {
+    let _home = Home::new();
+    seed_codex("", None);
+    let state = state_with(AppType::Codex, &[codex_gpt_relay("relay")], "relay").await;
+    let fake = install_codex(Some(OLD_CODEX));
+    crate::codex_config::replace_codex_bundled_models(native_models(OLD_CODEX));
+    enter(&state, &AppType::Codex, false).await.expect("enter");
+    assert!(!mirrors_official());
+    drop(fake);
+
+    let _fake = install_codex(Some(NEW_CODEX));
+    recheck_codex(&state).await;
+    assert!(mirrors_official());
+    assert!(mode(&AppType::Codex).attached);
 }

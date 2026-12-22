@@ -3,9 +3,9 @@
 //! Stack 模式和路由模式在界面上二选一，内部都是代理模式：Stack 模式多一个开关位
 //! （[`StackState::enabled`]）。Stack 模式下供应商列表是累加式的：添加的每一家（第三方）的
 //! 模型以带保留前缀的 id 发布给客户端，选中后请求直达那一家；不带前缀的请求发往「默认」
-//! 那家（代理路由），不做故障转移。Claude Code 的四档别名（启动默认、后台任务、子代理别名）
-//! 都指向默认那家列表里的第一个模型（[`claude_route_default`]），平时用哪个由用户在
-//! `/model` 里选。
+//! 那家（代理路由），不做故障转移。Claude Code 的四档别名可绑定名单中不同模型，
+//! 没绑定的档位跟随默认那家列表里的第一个模型（[`claude_route_default`]）；
+//! 平时主对话用哪个模型由用户在 `/model` 里选。
 //!
 //! - 名单和 key 登记簿存在 `live-state.json`（[`StackState`]），增删和客户端文件在同一个
 //!   操作里提交（`controller::set_stack_member`）；默认那家也在名单里，不能移除；
@@ -18,6 +18,7 @@
 
 use serde::Serialize;
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
 use crate::app_config::AppType;
 use crate::database::Database;
@@ -28,7 +29,7 @@ use crate::provider::{ClaudeStackModel, Provider};
 use crate::proxy::model_mapper::strip_one_m_suffix_for_upstream;
 use crate::services::provider::codex_client_catalog::StaleClients;
 
-use super::state::{self, StackState};
+use super::state::{self, StackRoleBindings, StackRoleTarget, StackState};
 
 /// Claude Code 的 Stack 模型 id：`ccs-claude-<key>--<model>`。id 里要有 `claude` 才进
 /// `/model` 选择器，不以 `claude-` 开头 MAX 窗口才生效。
@@ -158,7 +159,7 @@ pub enum Decoded<'a> {
 }
 
 /// 按客户端的格式解码模型 id。Claude：`ccs-claude-` 开头；Codex：`ccs-` 开头且含 `/`；
-/// Antigravity：`ccs-` 开头且含 `--`。
+/// Antigravity：`ccs-` 开头且含 `--`；Claude Desktop：`claude-fable-ccs-<6 位数字>`。
 pub fn decode<'a>(app: &AppType, id: &'a str) -> Decoded<'a> {
     let (rest, separator, one_m) = match app {
         AppType::Claude => {
@@ -706,15 +707,82 @@ pub fn claude_published(members: &[Member]) -> Vec<StackModel> {
         .collect()
 }
 
-/// 默认那家（路由）列表里的第一个模型：Stack 模式下 Claude Code 的四档别名（启动默认、后台
-/// 任务、子代理别名）都指向它。列表的顺序就是模型映射的顺序（`ANTHROPIC_MODEL` 在前），
-/// 所以没配列表的行用的是它的主模型。路由那家不在发布的成员里（Stack 模式关着、它没有模型）
-/// 时没有。
+/// 默认那家（路由）列表里的第一个模型：未绑定的 Claude Code 档位跟随它。
+/// 列表的顺序就是模型映射的顺序（`ANTHROPIC_MODEL` 在前），所以没配列表的行
+/// 用的是它的主模型。路由那家不在发布的成员里或没有模型时返回 None。
 pub fn claude_route_default(members: &[Member]) -> Option<StackModel> {
     let route = members.iter().find(|member| member.route)?;
     claude_models(&route.key, &route.provider)
         .into_iter()
         .next()
+}
+
+pub const CLAUDE_ROLES: [&str; 4] = ["haiku", "sonnet", "opus", "fable"];
+
+pub fn role_target<'a>(bindings: &'a StackRoleBindings, role: &str) -> Option<&'a StackRoleTarget> {
+    match role {
+        "haiku" => bindings.haiku.as_ref(),
+        "sonnet" => bindings.sonnet.as_ref(),
+        "opus" => bindings.opus.as_ref(),
+        "fable" => bindings.fable.as_ref(),
+        _ => None,
+    }
+}
+
+/// 按成员身份和模型 ID 匹配；不能靠模型名猜测另一家的目标。`[1m]` 标记不参与比较：用户给
+/// 这个模型改 1M 勾选只换标记，绑定要跟着走。
+pub fn claude_role_candidate(members: &[Member], target: &StackRoleTarget) -> Option<StackModel> {
+    let member = members
+        .iter()
+        .find(|member| member.provider.id == target.provider_id)?;
+    claude_models(&member.key, &member.provider)
+        .into_iter()
+        .find(|model| {
+            strip_one_m_suffix_for_upstream(&model.id)
+                == strip_one_m_suffix_for_upstream(&target.model_id)
+        })
+}
+
+/// 给界面看的绑定：还有效的换成现在发布的 id（1M 标记可能变了），失效的保留原值。
+pub fn claude_current_bindings(
+    members: &[Member],
+    bindings: &StackRoleBindings,
+) -> StackRoleBindings {
+    let current = |target: &Option<StackRoleTarget>| {
+        target.as_ref().map(|target| StackRoleTarget {
+            provider_id: target.provider_id.clone(),
+            model_id: claude_role_candidate(members, target)
+                .map_or_else(|| target.model_id.clone(), |model| model.id),
+        })
+    };
+    StackRoleBindings {
+        haiku: current(&bindings.haiku),
+        sonnet: current(&bindings.sonnet),
+        opus: current(&bindings.opus),
+        fable: current(&bindings.fable),
+    }
+}
+
+pub fn claude_role_models(
+    members: &[Member],
+    bindings: &StackRoleBindings,
+) -> (BTreeMap<&'static str, StackModel>, Vec<&'static str>) {
+    let fallback = claude_route_default(members);
+    let mut models = BTreeMap::new();
+    let mut invalid = Vec::new();
+    for role in CLAUDE_ROLES {
+        let selected = role_target(bindings, role).and_then(|target| {
+            let candidate = claude_role_candidate(members, target);
+            if candidate.is_none() {
+                invalid.push(role);
+            }
+            candidate
+        });
+        if let Some(model) = selected.or_else(|| fallback.clone()) {
+            models.insert(role, model);
+        }
+    }
+    (models, invalid)
 }
 
 /// 这个应用在 Stack 模式（代理模式且 Stack 模式开着）。读不出状态按不在处理。
@@ -809,6 +877,8 @@ pub enum StackMiss {
     Removed,
     /// 这家已经从 CC Switch 删除。
     Deleted,
+    /// Antigravity：仍在名单里，但这家现在只能直连。
+    CannotRoute,
     /// Antigravity：这家的协议和默认那家不同（换了默认那家之后不再发布），请求体对不上。
     WireProtocol,
 }
@@ -828,6 +898,9 @@ impl StackMiss {
             ),
             Self::Deleted => format!(
                 "聚合的模型 {model} 对应的供应商已删除，请在模型列表里重新选择 (The provider of aggregated model {model} was deleted; pick a model from the model list again)"
+            ),
+            Self::CannotRoute => format!(
+                "聚合的模型 {model} 对应的供应商现在只能直连，请在模型列表里重新选择 (The provider of aggregated model {model} now requires a direct connection. Pick another model from the list.)"
             ),
             Self::WireProtocol => format!(
                 "聚合的模型 {model} 所在供应商的协议和默认供应商不同，现在不可用，请在模型列表里重新选择 (The provider of aggregated model {model} speaks a different protocol from the default provider; pick a model from the model list again)"
@@ -874,6 +947,10 @@ pub fn resolve(
         return Ok(Resolved::Miss(StackMiss::Removed));
     }
     if *app == AppType::Agy {
+        // 已有会话仍可能携带这家改成只能直连之前发布的 id。
+        if !crate::services::provider::agy_direct::can_route(&provider) {
+            return Ok(Resolved::Miss(StackMiss::CannotRoute));
+        }
         let route = state::mode_state(store, app.as_str())?.proxy_route;
         let protocol = crate::live::project::agy::row_wire_protocol(&provider.settings_config);
         if route_protocol(db, app, route.as_deref())?.is_some_and(|route| route != protocol) {
@@ -961,7 +1038,7 @@ pub struct StackMemberView {
     pub provider_id: String,
     /// 发布给客户端的模型 id。
     pub model_ids: Vec<String>,
-    /// 这家是默认那家（代理路由）。Claude 的照常发布，第一个模型同时占着四档别名；Codex 的
+    /// 这家是默认那家（代理路由）。Claude 的照常发布，第一个模型供未绑定档位使用；Codex 的
     /// 模型是默认路由的目录行，`model_ids` 为空，默认换到别家后才带前缀发布。
     pub route: bool,
     /// 这家不做默认、只做成员时发布几个模型。换默认的预览用它：现在的默认那家（Codex、
@@ -988,6 +1065,14 @@ pub struct StackSubagentModel {
     pub default_effort: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StackRoleCandidate {
+    pub provider_id: String,
+    pub model_id: String,
+    pub display_name: String,
+}
+
 /// 给前端：Stack 模式的状态、名单和提示。
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -995,6 +1080,13 @@ pub struct StackView {
     /// 在 Stack 模式（代理模式且 Stack 模式开着）。
     pub active: bool,
     pub members: Vec<StackMemberView>,
+    /// Claude 四档用户保存的选择；空档跟随当前默认供应商。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role_bindings: Option<StackRoleBindings>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub role_candidates: Vec<StackRoleCandidate>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub role_invalid: Vec<&'static str>,
     /// Codex Stack 模型客户端看不到或看不全：`routeOwnsCatalog` 路由那家自己管理模型目录
     /// 文件，Stack 模型不发布；官方做路由时官方模型列表暂未取到：`officialModelsBundled`
     /// 暂用 Codex 自带的列表（可能缺账号专属的模型），`officialModelsUnavailable` Stack 模型
@@ -1010,8 +1102,8 @@ pub struct StackView {
     /// Codex 客户端还在用旧的模型列表（启动时读的目录），Stack 模型看不到，要重启才行。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale_clients: Option<StaleClients>,
-    /// `stale_clients` 对应的目录和登录（见 `codex_client_catalog::revision`）：用户关掉提示后，
-    /// 同一个供应商上目录又改了，这个值变了，前端重新显示。
+    /// `stale_clients` 对应的哪一代目录和登录（见 `codex_client_catalog::revision`）：用户关掉
+    /// 提示后，切走再切回或换了登录会换代，这个值变了，前端重新显示。同一份反复写入不换代。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale_revision: Option<String>,
     /// Codex：聚合面板「子代理模型」下拉的选项，发布 Stack 模型的成员按名单顺序。
@@ -2104,6 +2196,28 @@ mod tests {
                 resolve_in(&fx, AppType::Agy, "gemini-4-argon"),
                 Resolved::Plain
             ));
+        }
+
+        #[test]
+        fn an_old_aggregated_id_cannot_route_a_direct_only_member() {
+            let fx = fixture();
+            let app = AppType::Agy;
+            let model = "ccs-rc--gemini-3.5-flash@effort-high";
+            let mut row = fx.db.get_provider_by_id("rc", &app).unwrap().unwrap();
+            assert_eq!(hit(resolve_in(&fx, AppType::Agy, model)).0, "rc");
+
+            row.settings_config["gateway"]["caCertPath"] = json!("/fixture/ca.pem");
+            fx.db.save_provider(&app, &row).unwrap();
+            assert!(agy_models("rc", &row, Some("genai")).is_empty());
+            assert_eq!(
+                miss(resolve_in(&fx, AppType::Agy, model)),
+                StackMiss::CannotRoute
+            );
+
+            // 仍可路由时，旧会话里的模型名按原样交给上游判定。
+            row.settings_config["gateway"] = json!({"wireProtocol": "genai"});
+            fx.db.save_provider(&app, &row).unwrap();
+            assert_eq!(hit(resolve_in(&fx, AppType::Agy, model)).0, "rc");
         }
 
         #[test]
