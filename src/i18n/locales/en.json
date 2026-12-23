@@ -178,7 +178,7 @@
     "roleBindingsSaved": "Model bindings saved",
     "roleBindingsFailed": "Failed to save model bindings: {{error}}",
     "stackDefaultCannotRemove": "The default provider cannot be removed; set another provider as the default first",
-    "stackDefaultHint": "This is the default provider: the first model in its list handles Claude Code's startup and background tasks",
+    "stackDefaultHint": "This is the default provider: Claude Code starts with the first model in its list",
     "officialModelsBundled": "The official model list isn't available yet, so Codex's built-in list is used for now and account-specific models may be missing",
     "officialModelsUnavailable": "Aggregated models are unavailable for now: the Codex model list can't be read",
     "officialModelsOutdated": "Codex on this computer is too old to get the full official model list: update Codex (including the CLI) to the latest version",
@@ -4767,10 +4767,12 @@
       "saveFailed": "Failed to save: {{error}}"
     },
     "roleBindingsTitle": "Model bindings",
-    "roleBindingsLead": "Choose a model for each Claude Code tier. Following the default uses the default provider's first model.",
+    "roleBindingsLead": "Choose a model for each Claude Code tier. Tiers marked “default” follow the default provider.",
     "roleBindingDefault": "Follow default",
+    "roleBindingDefaultModel": "{{model}} (default)",
+    "roleBindingsReset": "Reset all to default",
     "roleBindingInvalidTag": "Unavailable",
-    "roleBindingInvalid": "The saved model is no longer in aggregation. Choose another model or follow the default.",
+    "roleBindingInvalid": "This model is no longer in aggregation. Choose another one or go back to the default.",
     "roleBindingsUnavailable": "The aggregated model list is unavailable. Try again shortly.",
     "queueMoved": "{{name}} moved to position {{position}}.",
     "status": {
@@ -5344,6 +5346,7 @@
       "installedMany": "Installed {{count}} Skills and enabled them in {{apps}}",
       "enableFailed": "Couldn't enable in {{apps}}; marked in the list",
       "uninstalledMany": "Uninstalled {{count}} Skills",
+      "missingRemoved": "Skill records removed: {{count}}",
       "backupAt": "Backed up to {{path}}",
       "copiedName": "Copied {{name}}",
       "openDirFailed": "Couldn't open the folder",
@@ -5414,6 +5417,18 @@
     },
     "restore": {
       "lead": "Pick a backup to restore its files and add it back to the list, enabled in {{apps}} (set by “Install to” in Discover)."
+    },
+    "missing": {
+      "title": "Files are missing for {{count}} Skills",
+      "body": "They may have been deleted outside CC Switch. Only the records are left in the list.",
+      "review": "Review and remove",
+      "badge": "Files missing",
+      "confirmTitle": "Remove {{count}} Skill records?",
+      "confirmTitleOne": "Remove the record for {{name}}?",
+      "confirmBody": "This removes only the records in CC Switch and cleans up broken links to them in your apps. Actual files in app folders are kept, and no backup is made. Later you can import the files that were kept, or reinstall. If the disk that stores your Skills just isn't connected, cancel first.",
+      "uninstallNote": "Files are already missing for {{count}} of them: only their records are removed, and actual files in app folders are kept.",
+      "confirmButton": "Remove records",
+      "listAria": "Records to remove"
     },
     "repoFail": {
       "title": "Couldn't read {{count}} repositories: {{repos}}",
